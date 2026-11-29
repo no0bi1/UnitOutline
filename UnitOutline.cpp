@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <d3d9.h>
 
+#include <intrin.h>
 #include <cstdint>
 #include <cmath>
 #ifdef OUTLINE_DEBUG
@@ -426,12 +427,33 @@ namespace
     }
 
     // ---- hooks
+    // True when the call came from WoW.exe itself. Other mods (ComfyAtmosphere) issue extra draws of their own
+    // around the client's (held water chunks, grass, stealth passes, shadow replays); depending on which DLL
+    // patched the draw function first those reach this hook too, and with a selected unit's batch active they
+    // were stamped into the mask as terrain-shaped blobs. Only the client's own draw is the unit's.
+    bool g_gateCaller;   // set when another module already owns the draw slot, i.e. we are the outermost hook
+
+    bool FromClient(void* ret)
+    {
+        static uintptr_t lo, hi;
+        if (!lo)
+        {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+            hi = base + nt->OptionalHeader.SizeOfImage;
+            lo = base;
+        }
+        const uintptr_t r = reinterpret_cast<uintptr_t>(ret);
+        return r >= lo && r < hi;
+    }
+
     HRESULT STDMETHODCALLTYPE DipDetour(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc)
     {
         // Draws another mod issues from inside the client's draw (shadow/depth passes) come back through the
         // same slot; they are not the selected unit's.
+        const bool client = !g_gateCaller || FromClient(_ReturnAddress());
         static bool inside;
-        if (inside) return origDip(d, t, bv, mi, nv, si, pc);
+        if (inside || !client) return origDip(d, t, bv, mi, nv, si, pc);
         inside = true;
         const HRESULT hr = origDip(d, t, bv, mi, nv, si, pc);
         inside = false;
@@ -482,6 +504,13 @@ namespace
     {
         void** vtbl = *reinterpret_cast<void***>(d);
         ResolveReal(vtbl);
+        {
+            HMODULE vt = nullptr, fn = nullptr;
+            const DWORD fl = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+            GetModuleHandleExA(fl, reinterpret_cast<LPCSTR>(vtbl), &vt);
+            GetModuleHandleExA(fl, reinterpret_cast<LPCSTR>(vtbl[kDipVtable]), &fn);
+            g_gateCaller = vt && fn && vt != fn;
+        }
         if (MH_CreateHook(vtbl[kDipVtable], reinterpret_cast<void*>(&DipDetour), reinterpret_cast<void**>(&origDip)) == MH_OK)
             MH_EnableHook(vtbl[kDipVtable]);
         dipHooked = true;
