@@ -87,6 +87,8 @@ namespace
     const LuaReg luaReg[] = { { "Config", LuaConfig }, { nullptr, nullptr } };
     void* luaState;
 
+    bool g_dead;   // a fault happened in our own D3D work: outlines stay off for the rest of the session
+
     // ---- selected models
     struct Target { uint32_t model; float rgb[3]; };
     Target g_t[16];
@@ -149,7 +151,6 @@ namespace
     void* g_real[128];
     bool  g_realOk;
     void* g_realDip;    // what Stamp draws with; never a function we hooked (that would recurse)
-    bool  g_dead;       // a fault happened in our own D3D work: outlines stay off for the rest of the session
 
     void ResolveReal(void** live)
     {
