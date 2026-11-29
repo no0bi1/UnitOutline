@@ -139,6 +139,81 @@ namespace
         return -1;
     }
 
+    // ---- the device, reached around other mods' hooks
+    // ComfyAtmosphere (and similar mods) patch the shared device vtable and read the client's own calls as
+    // frame structure: a SetRenderTarget away from the world target means "the world has ended", and every
+    // draw is recorded. Our mask work is not the client's, so it calls the functions that were in the vtable
+    // before anyone patched it, read from the d3d9 module's file. Without that, the first Stamp ended
+    // Comfy's world mid-frame, and Comfy's own shadow/depth draws were stamped into our mask.
+    void* g_real[128];
+    bool  g_realOk;
+
+    void ResolveReal(void** live)
+    {
+        for (int i = 0; i < 128; ++i) g_real[i] = live[i];
+        HMODULE mod = nullptr;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCSTR>(live), &mod) || !mod)
+            return;
+        char path[MAX_PATH];
+        if (!GetModuleFileNameA(mod, path, MAX_PATH)) return;
+        HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+        const DWORD size = GetFileSize(f, nullptr);
+        BYTE* buf = size && size < (64u << 20) ? static_cast<BYTE*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) : nullptr;
+        DWORD got = 0;
+        if (buf && ReadFile(f, buf, size, &got, nullptr) && got == size)
+        {
+            auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(buf);
+            auto* nt  = reinterpret_cast<IMAGE_NT_HEADERS32*>(buf + dos->e_lfanew);
+            const uint32_t base = reinterpret_cast<uint32_t>(mod);
+            const uint32_t rva  = reinterpret_cast<uint32_t>(live) - base;
+            const uint32_t delta = base - nt->OptionalHeader.ImageBase;
+            const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+            for (int k = 0; k < nt->FileHeader.NumberOfSections; ++k, ++sec)
+            {
+                if (rva < sec->VirtualAddress || rva + 128 * 4 > sec->VirtualAddress + sec->SizeOfRawData) continue;
+                const uint32_t* p = reinterpret_cast<uint32_t*>(buf + sec->PointerToRawData + (rva - sec->VirtualAddress));
+                void* tmp[128];
+                bool ok = true;
+                for (int i = 0; i < 128 && ok; ++i)
+                {
+                    const uint32_t v = p[i] + delta;
+                    tmp[i] = reinterpret_cast<void*>(v);
+                    ok = v >= base && v < base + nt->OptionalHeader.SizeOfImage;   // relocated pointer into the module
+                }
+                if (ok) { for (int i = 0; i < 128; ++i) g_real[i] = tmp[i]; g_realOk = true; }
+                break;
+            }
+        }
+        if (buf) VirtualFree(buf, 0, MEM_RELEASE);
+        CloseHandle(f);
+    }
+
+    // Same method names as IDirect3DDevice9, forwarded to g_real.
+    struct Dev
+    {
+        IDirect3DDevice9* p;
+        template <class F> F fn(int i) const { return reinterpret_cast<F>(g_real[i]); }
+        HRESULT GetRenderTarget(DWORD i, IDirect3DSurface9** s) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, DWORD, IDirect3DSurface9**)>(38)(p, i, s); }
+        HRESULT SetRenderTarget(DWORD i, IDirect3DSurface9* s) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, DWORD, IDirect3DSurface9*)>(37)(p, i, s); }
+        HRESULT GetDepthStencilSurface(IDirect3DSurface9** s) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, IDirect3DSurface9**)>(40)(p, s); }
+        HRESULT SetDepthStencilSurface(IDirect3DSurface9* s) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, IDirect3DSurface9*)>(39)(p, s); }
+        HRESULT GetViewport(D3DVIEWPORT9* v) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, D3DVIEWPORT9*)>(48)(p, v); }
+        HRESULT SetViewport(const D3DVIEWPORT9* v) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, const D3DVIEWPORT9*)>(47)(p, v); }
+        HRESULT Clear(DWORD n, const D3DRECT* r, DWORD fl, D3DCOLOR c, float z, DWORD st) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, DWORD, const D3DRECT*, DWORD, D3DCOLOR, float, DWORD)>(43)(p, n, r, fl, c, z, st); }
+        HRESULT SetRenderState(D3DRENDERSTATETYPE t, DWORD v) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, D3DRENDERSTATETYPE, DWORD)>(57)(p, t, v); }
+        HRESULT GetRenderState(D3DRENDERSTATETYPE t, DWORD* v) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, D3DRENDERSTATETYPE, DWORD*)>(58)(p, t, v); }
+        HRESULT SetTexture(DWORD s, IDirect3DBaseTexture9* t) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, DWORD, IDirect3DBaseTexture9*)>(65)(p, s, t); }
+        HRESULT SetTextureStageState(DWORD s, D3DTEXTURESTAGESTATETYPE t, DWORD v) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD)>(67)(p, s, t, v); }
+        HRESULT SetSamplerState(DWORD s, D3DSAMPLERSTATETYPE t, DWORD v) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, DWORD, D3DSAMPLERSTATETYPE, DWORD)>(69)(p, s, t, v); }
+        HRESULT DrawPrimitiveUP(D3DPRIMITIVETYPE t, UINT n, const void* d, UINT st) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, D3DPRIMITIVETYPE, UINT, const void*, UINT)>(83)(p, t, n, d, st); }
+        HRESULT SetFVF(DWORD f) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, DWORD)>(89)(p, f); }
+        HRESULT SetVertexShader(IDirect3DVertexShader9* s) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, IDirect3DVertexShader9*)>(92)(p, s); }
+        HRESULT SetPixelShader(IDirect3DPixelShader9* s) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, IDirect3DPixelShader9*)>(107)(p, s); }
+        HRESULT DrawIndexedPrimitive(D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc) const { return fn<DipFn>(82)(p, t, bv, mi, nv, si, pc); }
+    };
+
     // ---- D3D resources
     IDirect3DTexture9*    maskTex;
     IDirect3DTexture9*    ringTex;
@@ -212,71 +287,71 @@ namespace
 
     struct Saved { IDirect3DSurface9* rt; IDirect3DSurface9* ds; D3DVIEWPORT9 vp; };
 
-    void Begin(IDirect3DDevice9* d, Saved& s, IDirect3DSurface9* into)
+    void Begin(const Dev& d, Saved& s, IDirect3DSurface9* into)
     {
-        d->GetRenderTarget(0, &s.rt);
-        d->GetDepthStencilSurface(&s.ds);
-        d->GetViewport(&s.vp);
+        d.GetRenderTarget(0, &s.rt);
+        d.GetDepthStencilSurface(&s.ds);
+        d.GetViewport(&s.vp);
         stateBlock->Capture();
-        d->SetRenderTarget(0, into);
-        d->SetDepthStencilSurface(nullptr);
+        d.SetRenderTarget(0, into);
+        d.SetDepthStencilSurface(nullptr);
     }
 
-    void End(IDirect3DDevice9* d, Saved& s)
+    void End(const Dev& d, Saved& s)
     {
         stateBlock->Apply();
-        d->SetRenderTarget(0, s.rt);
-        d->SetDepthStencilSurface(s.ds);
-        d->SetViewport(&s.vp);
+        d.SetRenderTarget(0, s.rt);
+        d.SetDepthStencilSurface(s.ds);
+        d.SetViewport(&s.vp);
         Release(s.rt);
         Release(s.ds);
     }
 
     // Re-issues the draw that just happened as a flat color into the mask.
-    void Stamp(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc)
+    void Stamp(const Dev& d, D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc)
     {
-        if (!Ensure(d)) return;
+        if (!Ensure(d.p)) return;
 #ifdef OUTLINE_DEBUG
         ++st.stamped;
 #endif
         DWORD blend;
-        d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+        d.GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
 
         Saved s;
         Begin(d, s, maskSurf);
         if (!g_stamped)
         {
-            d->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+            d.Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
             g_stamped = true;
         }
         const float* c = g_t[g_cur].rgb;
-        d->SetPixelShader(nullptr);
-        d->SetRenderState(D3DRS_ZENABLE, FALSE);
-        d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-        d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-        d->SetRenderState(D3DRS_ALPHATESTENABLE, blend);           // translucent layer: keep only its mostly-opaque texels
+        d.SetPixelShader(nullptr);
+        d.SetRenderState(D3DRS_ZENABLE, FALSE);
+        d.SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        d.SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        d.SetRenderState(D3DRS_ALPHATESTENABLE, blend);           // translucent layer: keep only its mostly-opaque texels
         if (blend)
         {
-            d->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
-            d->SetRenderState(D3DRS_ALPHAREF, 0x80);
+            d.SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+            d.SetRenderState(D3DRS_ALPHAREF, 0x80);
         }
-        d->SetRenderState(D3DRS_FOGENABLE, FALSE);
-        d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-        d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-        d->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_ARGB(255, int(c[0] * 255.0f + 0.5f), int(c[1] * 255.0f + 0.5f), int(c[2] * 255.0f + 0.5f)));
-        d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-        d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
-        d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-        d->SetTextureStageState(0, D3DTSS_ALPHAARG1, blend ? D3DTA_TEXTURE : D3DTA_TFACTOR);
-        d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-        d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
-        origDip(d, t, bv, mi, nv, si, pc);
+        d.SetRenderState(D3DRS_FOGENABLE, FALSE);
+        d.SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        d.SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        d.SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_ARGB(255, int(c[0] * 255.0f + 0.5f), int(c[1] * 255.0f + 0.5f), int(c[2] * 255.0f + 0.5f)));
+        d.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        d.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
+        d.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        d.SetTextureStageState(0, D3DTSS_ALPHAARG1, blend ? D3DTA_TEXTURE : D3DTA_TFACTOR);
+        d.SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        d.SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        d.DrawIndexedPrimitive(t, bv, mi, nv, si, pc);
         End(d, s);
     }
 
     struct Vtx { float x, y, z, rhw, u, v; };
 
-    void Quad(IDirect3DDevice9* d, float du, float dv)
+    void Quad(const Dev& d, float du, float dv)
     {
         const float r = static_cast<float>(g_w) - 0.5f, b = static_cast<float>(g_h) - 0.5f;
         const Vtx q[4] = {
@@ -285,43 +360,43 @@ namespace
             { -0.5f, b,     0.0f, 1.0f, du,        1.0f + dv },
             { r,     b,     0.0f, 1.0f, 1.0f + du, 1.0f + dv },
         };
-        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
+        d.DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(Vtx));
     }
 
     // Mask -> ring (mask dilated, then its own interior carved out) -> blended over the frame.
-    void Composite(IDirect3DDevice9* d)
+    void Composite(const Dev& d)
     {
         g_stamped = false;
         Saved s;
         Begin(d, s, ringSurf);
 
-        d->SetVertexShader(nullptr);
-        d->SetPixelShader(nullptr);
-        d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
-        d->SetRenderState(D3DRS_ZENABLE, FALSE);
-        d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-        d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-        d->SetRenderState(D3DRS_FOGENABLE, FALSE);
-        d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-        d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-        d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-        d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-        d->SetTexture(0, maskTex);
-        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-        d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-        d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-        d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-        d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-        d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        d.SetVertexShader(nullptr);
+        d.SetPixelShader(nullptr);
+        d.SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+        d.SetRenderState(D3DRS_ZENABLE, FALSE);
+        d.SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        d.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        d.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        d.SetRenderState(D3DRS_FOGENABLE, FALSE);
+        d.SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        d.SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        d.SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        d.SetTexture(0, maskTex);
+        d.SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        d.SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        d.SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        d.SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        d.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        d.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        d.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        d.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        d.SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        d.SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 
-        d->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
-        d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
-        d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        d.Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        d.SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+        d.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
         static const float dir[8][2] = { {1,0}, {-1,0}, {0,1}, {0,-1}, {0.7071f,0.7071f}, {-0.7071f,0.7071f}, {0.7071f,-0.7071f}, {-0.7071f,-0.7071f} };
         for (int ring = 0; ring < 2; ++ring)
         {
@@ -329,20 +404,20 @@ namespace
             for (int i = 0; i < 8; ++i)
                 Quad(d, dir[i][0] * r / g_w, dir[i][1] * r / g_h);
         }
-        d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
-        d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        d.SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
+        d.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
         Quad(d, 0.0f, 0.0f);
 
-        d->SetRenderTarget(0, s.rt);
-        d->SetDepthStencilSurface(s.ds);
-        d->SetViewport(&s.vp);
-        d->SetTexture(0, ringTex);
-        d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-        d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-        d->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_ARGB(int(cfg.opacity * 255.0f + 0.5f), 255, 255, 255));
-        d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-        d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-        d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
+        d.SetRenderTarget(0, s.rt);
+        d.SetDepthStencilSurface(s.ds);
+        d.SetViewport(&s.vp);
+        d.SetTexture(0, ringTex);
+        d.SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        d.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        d.SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_ARGB(int(cfg.opacity * 255.0f + 0.5f), 255, 255, 255));
+        d.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        d.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        d.SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
         Quad(d, 0.0f, 0.0f);
 
         stateBlock->Apply();
@@ -353,14 +428,20 @@ namespace
     // ---- hooks
     HRESULT STDMETHODCALLTYPE DipDetour(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc)
     {
+        // Draws another mod issues from inside the client's draw (shadow/depth passes) come back through the
+        // same slot; they are not the selected unit's.
+        static bool inside;
+        if (inside) return origDip(d, t, bv, mi, nv, si, pc);
+        inside = true;
         const HRESULT hr = origDip(d, t, bv, mi, nv, si, pc);
-        if (g_cur >= 0)
+        inside = false;
+        if (g_cur >= 0 && g_realOk)
         {
 #ifdef OUTLINE_DEBUG
             ++st.draws;
             if (g_type >= 0 && g_type < 6) { ++st.dt[g_type]; st.prim[g_type] += pc; }
 #endif
-            Stamp(d, t, bv, mi, nv, si, pc);
+            Stamp(Dev{ d }, t, bv, mi, nv, si, pc);
         }
         return hr;
     }
@@ -400,6 +481,7 @@ namespace
     void HookDevice(IDirect3DDevice9* d)
     {
         void** vtbl = *reinterpret_cast<void***>(d);
+        ResolveReal(vtbl);
         if (MH_CreateHook(vtbl[kDipVtable], reinterpret_cast<void*>(&DipDetour), reinterpret_cast<void**>(&origDip)) == MH_OK)
             MH_EnableHook(vtbl[kDipVtable]);
         dipHooked = true;
@@ -424,7 +506,7 @@ namespace
         FlushStats();
 #endif
         const int r = origRenderWorld(self);
-        if (g_stamped && d) Composite(d);
+        if (g_stamped && d && g_realOk) Composite(Dev{ d });
         g_n = 0;
         return r;
     }

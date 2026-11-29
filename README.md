@@ -30,4 +30,8 @@ end of the world render the mask is dilated into a ring and blended over the fra
 The addon pushes settings through `UnitOutline.Config`, which the DLL registers on the first world
 render.
 
+Other mods that patch the D3D9 device vtable (ComfyAtmosphere, for one) read the client's calls as frame
+structure. The DLL therefore does its own mask work through the vtable's original function pointers (read
+from the d3d9 module's file), so its render-target switches and draws are invisible to them.
+
 Addresses are for 1.12.1.5875 only. MinHook is BSD-2-Clause (Tsuda Kageyu).
