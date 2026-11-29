@@ -124,7 +124,7 @@ namespace
     void Select()
     {
         g_n = 0;
-        if (!cfg.enable) return;
+        if (!cfg.enable || g_dead) return;
         const uint32_t player = UnitObject("player");
         if (!player) return;
         const uint32_t target = UnitObject("target");
@@ -148,6 +148,8 @@ namespace
     // Comfy's world mid-frame, and Comfy's own shadow/depth draws were stamped into our mask.
     void* g_real[128];
     bool  g_realOk;
+    void* g_realDip;    // what Stamp draws with; never a function we hooked (that would recurse)
+    bool  g_dead;       // a fault happened in our own D3D work: outlines stay off for the rest of the session
 
     void ResolveReal(void** live)
     {
@@ -212,7 +214,7 @@ namespace
         HRESULT SetFVF(DWORD f) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, DWORD)>(89)(p, f); }
         HRESULT SetVertexShader(IDirect3DVertexShader9* s) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, IDirect3DVertexShader9*)>(92)(p, s); }
         HRESULT SetPixelShader(IDirect3DPixelShader9* s) const { return fn<HRESULT (STDMETHODCALLTYPE*)(void*, IDirect3DPixelShader9*)>(107)(p, s); }
-        HRESULT DrawIndexedPrimitive(D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc) const { return fn<DipFn>(82)(p, t, bv, mi, nv, si, pc); }
+        HRESULT DrawIndexedPrimitive(D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc) const { return reinterpret_cast<DipFn>(g_realDip)(p, t, bv, mi, nv, si, pc); }
     };
 
     // ---- D3D resources
@@ -427,6 +429,20 @@ namespace
     }
 
     // ---- hooks
+    // A fault inside our own D3D work (a resource another mod released under us, say) must not take the
+    // client with it: outlines go off for the session instead. No C++ objects in these, so __try is allowed.
+    void SafeStamp(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc)
+    {
+        __try { Stamp(Dev{ d }, t, bv, mi, nv, si, pc); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { g_dead = true; g_stamped = false; }
+    }
+
+    void SafeComposite(IDirect3DDevice9* d)
+    {
+        __try { Composite(Dev{ d }); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { g_dead = true; g_stamped = false; }
+    }
+
     // True when the call came from WoW.exe itself. Other mods (ComfyAtmosphere) issue extra draws of their own
     // around the client's (held water chunks, grass, stealth passes, shadow replays); depending on which DLL
     // patched the draw function first those reach this hook too, and with a selected unit's batch active they
@@ -457,13 +473,13 @@ namespace
         inside = true;
         const HRESULT hr = origDip(d, t, bv, mi, nv, si, pc);
         inside = false;
-        if (g_cur >= 0 && g_realOk)
+        if (g_cur >= 0 && !g_dead && g_realDip)
         {
 #ifdef OUTLINE_DEBUG
             ++st.draws;
             if (g_type >= 0 && g_type < 6) { ++st.dt[g_type]; st.prim[g_type] += pc; }
 #endif
-            Stamp(Dev{ d }, t, bv, mi, nv, si, pc);
+            SafeStamp(d, t, bv, mi, nv, si, pc);
         }
         return hr;
     }
@@ -504,6 +520,7 @@ namespace
     {
         void** vtbl = *reinterpret_cast<void***>(d);
         ResolveReal(vtbl);
+        const bool sameDip = g_real[kDipVtable] == vtbl[kDipVtable];   // nobody patched before us: the pristine function is the one we hook
         {
             HMODULE vt = nullptr, fn = nullptr;
             const DWORD fl = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
@@ -513,6 +530,7 @@ namespace
         }
         if (MH_CreateHook(vtbl[kDipVtable], reinterpret_cast<void*>(&DipDetour), reinterpret_cast<void**>(&origDip)) == MH_OK)
             MH_EnableHook(vtbl[kDipVtable]);
+        g_realDip = sameDip ? reinterpret_cast<void*>(origDip) : g_real[kDipVtable];   // the trampoline skips our own hook
         dipHooked = true;
     }
 
@@ -535,7 +553,7 @@ namespace
         FlushStats();
 #endif
         const int r = origRenderWorld(self);
-        if (g_stamped && d && g_realOk) Composite(Dev{ d });
+        if (g_stamped && d && !g_dead && g_realDip) SafeComposite(d);
         g_n = 0;
         return r;
     }
