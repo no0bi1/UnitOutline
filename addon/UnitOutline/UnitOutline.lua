@@ -204,13 +204,16 @@ driver:SetScript("OnEvent", function()
 end)
 
 -- the DLL registers UnitOutline.Config on its first world render; after that, re-evaluate smart mode 4x/second
-local elapsed = 0
+-- the DLL stays off unless pushes keep arriving, so they are repeated once a second: no addon, no outline
+local elapsed, beat = 0, 0
 driver:SetScript("OnUpdate", function()
     elapsed = elapsed + arg1
     if elapsed < 0.25 or not (UnitOutline and UnitOutlineDB) then return end
+    beat = beat + elapsed
     elapsed = 0
     local db = UnitOutlineDB
-    if sent == nil then
+    if sent == nil or beat >= 1 then
+        beat = 0
         Apply()
     elseif db.auto == 1 and db.enable == 1 then
         local on = Engaged() and 1 or 0

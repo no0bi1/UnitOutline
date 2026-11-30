@@ -56,7 +56,7 @@ namespace
     // ---- settings, pushed from the GUI addon
     struct Config
     {
-        bool  enable = true, players = true, npcs = true;
+        bool  enable = false, players = true, npcs = true;   // off until the addon pushes settings
         bool  src[2][3] = { { true, true, true }, { true, true, true } };   // [target, mouseover][hostile, neutral, friendly]
         float thickness = 2.0f, opacity = 1.0f;
         float hostile[3]  = { 1.0f, 0.1f, 0.1f };
@@ -64,8 +64,11 @@ namespace
         float friendly[3] = { 0.0f, 0.8f, 0.0f };
     } cfg;
 
+    DWORD g_lastConfig;   // tick of the addon's last push; it repeats them, so no pushes means no addon
+
     int __fastcall LuaConfig(void* L)
     {
+        g_lastConfig = GetTickCount();
         double v[20];
         for (int i = 0; i < 20; ++i) v[i] = GameToNumber(L, i + 1);
         cfg.enable    = v[0] != 0;
@@ -126,7 +129,7 @@ namespace
     void Select()
     {
         g_n = 0;
-        if (!cfg.enable || g_dead) return;
+        if (!cfg.enable || g_dead || !g_lastConfig || GetTickCount() - g_lastConfig > 5000) return;
         const uint32_t player = UnitObject("player");
         if (!player) return;
         const uint32_t target = UnitObject("target");
