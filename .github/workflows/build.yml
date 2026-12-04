@@ -3,8 +3,13 @@ name: Build UnitOutline
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
+    paths-ignore:
+      - 'README.md'
+      - 'addon/**'
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -26,22 +31,31 @@ jobs:
           sudo chmod +x /usr/local/bin/clang-cl
           echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # `cargo install xwin` compiles it from source (minutes) and `xwin splat` re-downloads the whole
+      # Windows SDK (hundreds of MB) on every run; both are cached now.
+      - name: Cache xwin and the x86 Windows SDK
+        id: xwin-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/xwin
+            xwinSDK
+          key: xwin-x86-v1
 
       - name: Install xwin and download the x86 Windows SDK
+        if: steps.xwin-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euxo pipefail
           cargo install xwin --locked
           "$HOME/.cargo/bin/xwin" --accept-license --arch x86 splat --output ./xwinSDK
-          
 
       - name: Build 32-bit DLL
         shell: bash
         run: |
           set -euxo pipefail
           make -f UnitOutline.mk clean
-          make -f UnitOutline.mk V=1 CXX=clang-cl LD=/usr/lib/llvm-19/bin/lld-link
+          make -j"$(nproc)" -f UnitOutline.mk V=1 CXX=clang-cl LD=/usr/lib/llvm-19/bin/lld-link
           test -s UnitOutline.dll
 
       - uses: actions/upload-artifact@v7
