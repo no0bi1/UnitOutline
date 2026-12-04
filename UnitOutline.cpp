@@ -90,7 +90,9 @@ namespace
     const LuaReg luaReg[] = { { "Config", LuaConfig }, { nullptr, nullptr } };
     void* luaState;
 
-    bool g_dead;   // a fault happened in our own D3D work: outlines stay off for the rest of the session
+    bool  g_dead;        // a fault happened in our own D3D work: outlines pause, then retry (a few times)
+    DWORD g_deadTick;
+    int   g_faults;
 
     // ---- selected models
     struct Target { uint32_t model; float rgb[3]; };
@@ -129,7 +131,8 @@ namespace
     void Select()
     {
         g_n = 0;
-        if (!cfg.enable || g_dead || !g_lastConfig || GetTickCount() - g_lastConfig > 5000) return;
+        if (g_dead && g_faults < 5 && GetTickCount() - g_deadTick > 3000) g_dead = false;   // resources were dropped on the fault; Ensure rebuilds them
+        if (!cfg.enable || g_dead || !g_lastConfig || GetTickCount() - g_lastConfig > 30000) return;
         const uint32_t player = UnitObject("player");
         if (!player) return;
         const uint32_t target = UnitObject("target");
@@ -293,12 +296,15 @@ namespace
     }
 
     struct Saved { IDirect3DSurface9* rt; IDirect3DSurface9* ds; D3DVIEWPORT9 vp; };
+    Saved g_saved;
+    bool  g_open;   // mask work has redirected the render target and not yet put it back
 
     void Begin(const Dev& d, Saved& s, IDirect3DSurface9* into)
     {
         d.GetRenderTarget(0, &s.rt);
         d.GetDepthStencilSurface(&s.ds);
         d.GetViewport(&s.vp);
+        g_open = true;
         stateBlock->Capture();
         d.SetRenderTarget(0, into);
         d.SetDepthStencilSurface(nullptr);
@@ -312,6 +318,7 @@ namespace
         d.SetViewport(&s.vp);
         Release(s.rt);
         Release(s.ds);
+        g_open = false;
     }
 
     // Re-issues the draw that just happened as a flat color into the mask.
@@ -324,7 +331,7 @@ namespace
         DWORD blend;
         d.GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
 
-        Saved s;
+        Saved& s = g_saved;
         Begin(d, s, maskSurf);
         if (!g_stamped)
         {
@@ -374,7 +381,7 @@ namespace
     void Composite(const Dev& d)
     {
         g_stamped = false;
-        Saved s;
+        Saved& s = g_saved;
         Begin(d, s, ringSurf);
 
         d.SetVertexShader(nullptr);
@@ -430,21 +437,56 @@ namespace
         stateBlock->Apply();
         Release(s.rt);
         Release(s.ds);
+        g_open = false;
     }
 
     // ---- hooks
     // A fault inside our own D3D work (a resource another mod released under us, say) must not take the
     // client with it: outlines go off for the session instead. No C++ objects in these, so __try is allowed.
+    void Restore(IDirect3DDevice9* d)
+    {
+        __try
+        {
+            const Dev dv{ d };
+            if (g_open)
+            {
+                if (g_saved.rt) dv.SetRenderTarget(0, g_saved.rt);
+                dv.SetDepthStencilSurface(g_saved.ds);
+                dv.SetViewport(&g_saved.vp);
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        g_open = false;
+    }
+
+    void DropResources()
+    {
+        __try { ReleaseResources(); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { maskSurf = ringSurf = nullptr; maskTex = ringTex = nullptr; stateBlock = nullptr; }
+    }
+
+    // Put the client's render target back first (a fault mid-Stamp would otherwise leave the world drawing
+    // into our mask), drop our resources, and pause; Select resumes after a cooldown.
+    void OnFault(IDirect3DDevice9* d)
+    {
+        Restore(d);
+        DropResources();
+        g_dead = true;
+        g_deadTick = GetTickCount();
+        ++g_faults;
+        g_stamped = false;
+    }
+
     void SafeStamp(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc)
     {
         __try { Stamp(Dev{ d }, t, bv, mi, nv, si, pc); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { g_dead = true; g_stamped = false; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { OnFault(d); }
     }
 
     void SafeComposite(IDirect3DDevice9* d)
     {
         __try { Composite(Dev{ d }); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { g_dead = true; g_stamped = false; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { OnFault(d); }
     }
 
     // True when the call came from WoW.exe itself. Other mods (ComfyAtmosphere) issue extra draws of their own
