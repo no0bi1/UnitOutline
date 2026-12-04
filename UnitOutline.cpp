@@ -10,9 +10,7 @@
 #include <intrin.h>
 #include <cstdint>
 #include <cmath>
-#ifdef OUTLINE_DEBUG
 #include <cstdio>
-#endif
 
 #include "MinHook.h"
 
@@ -90,6 +88,21 @@ namespace
     const LuaReg luaReg[] = { { "Config", LuaConfig }, { nullptr, nullptr } };
     void* luaState;
 
+    // UnitOutline.log next to WoW.exe: one line per event (not per frame), capped.
+    void Note(const char* fmt, unsigned a = 0, unsigned b = 0, unsigned c = 0)
+    {
+        static int lines;
+        if (lines >= 300) return;
+        ++lines;
+        if (FILE* f = fopen("UnitOutline.log", "a"))
+        {
+            fprintf(f, "[%lu] ", GetTickCount());
+            fprintf(f, fmt, a, b, c);
+            fputc('\n', f);
+            fclose(f);
+        }
+    }
+
     bool  g_dead;        // a fault happened in our own D3D work: outlines pause, then retry (a few times)
     DWORD g_deadTick;
     int   g_faults;
@@ -131,6 +144,10 @@ namespace
     void Select()
     {
         g_n = 0;
+        static int why;
+        const int now = !cfg.enable ? 1 : g_dead ? 2 : (!g_lastConfig || GetTickCount() - g_lastConfig > 30000) ? 3 : 0;
+        if (now != why) { Note("select state %u -> %u (1 disabled, 2 fault pause, 3 no addon push)", why, now); why = now; }
+        if (!g_dead && g_faults && GetTickCount() - g_deadTick > 60000) g_faults = 0;   // stable for a minute: forgive
         if (g_dead && g_faults < 5 && GetTickCount() - g_deadTick > 3000) g_dead = false;   // resources were dropped on the fault; Ensure rebuilds them
         if (!cfg.enable || g_dead || !g_lastConfig || GetTickCount() - g_lastConfig > 30000) return;
         const uint32_t player = UnitObject("player");
@@ -274,24 +291,32 @@ namespace
         return Valid(gx) ? *reinterpret_cast<IDirect3DDevice9**>(gx + 0x38A8) : nullptr;
     }
 
-    bool MakeTarget(IDirect3DDevice9* d, IDirect3DTexture9*& tex, IDirect3DSurface9*& surf)
+    HRESULT CreateTexture_(IDirect3DDevice9* d)
     {
-        return SUCCEEDED(d->CreateTexture(g_w, g_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, nullptr))
-            && SUCCEEDED(tex->GetSurfaceLevel(0, &surf));
+        HRESULT h = d->CreateTexture(g_w, g_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &maskTex, nullptr);
+        if (SUCCEEDED(h)) h = maskTex->GetSurfaceLevel(0, &maskSurf);
+        if (SUCCEEDED(h)) h = d->CreateTexture(g_w, g_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &ringTex, nullptr);
+        if (SUCCEEDED(h)) h = ringTex->GetSurfaceLevel(0, &ringSurf);
+        if (SUCCEEDED(h)) h = d->CreateStateBlock(D3DSBT_ALL, &stateBlock);
+        return h;
     }
 
     bool Ensure(IDirect3DDevice9* d)
     {
         if (maskSurf) return true;
+        static DWORD failedAt;
+        if (failedAt && GetTickCount() - failedAt < 2000) return false;   // a failing allocation is not retried every draw
         IDirect3DSurface9* bb = nullptr;
         if (FAILED(d->GetRenderTarget(0, &bb))) return false;
         D3DSURFACE_DESC desc;
         bb->GetDesc(&desc);
         bb->Release();
         g_w = desc.Width; g_h = desc.Height;
-        if (MakeTarget(d, maskTex, maskSurf) && MakeTarget(d, ringTex, ringSurf) && SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &stateBlock)))
-            return true;
+        const HRESULT h = CreateTexture_(d);
+        if (SUCCEEDED(h)) { failedAt = 0; return true; }
+        Note("resource creation failed hr=%08X (%ux%u)", static_cast<unsigned>(h), g_w, g_h);
         ReleaseResources();
+        failedAt = GetTickCount();
         return false;
     }
 
@@ -467,8 +492,17 @@ namespace
 
     // Put the client's render target back first (a fault mid-Stamp would otherwise leave the world drawing
     // into our mask), drop our resources, and pause; Select resumes after a cooldown.
+    unsigned g_exCode, g_exAddr;
+    int Filter(EXCEPTION_POINTERS* e)
+    {
+        g_exCode = e->ExceptionRecord->ExceptionCode;
+        g_exAddr = reinterpret_cast<unsigned>(e->ExceptionRecord->ExceptionAddress);
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+
     void OnFault(IDirect3DDevice9* d)
     {
+        Note("fault code=%08X addr=%08X n=%u", g_exCode, g_exAddr, g_n);
         Restore(d);
         DropResources();
         g_dead = true;
@@ -480,13 +514,13 @@ namespace
     void SafeStamp(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT bv, UINT mi, UINT nv, UINT si, UINT pc)
     {
         __try { Stamp(Dev{ d }, t, bv, mi, nv, si, pc); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { OnFault(d); }
+        __except (Filter(GetExceptionInformation())) { OnFault(d); }
     }
 
     void SafeComposite(IDirect3DDevice9* d)
     {
         __try { Composite(Dev{ d }); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { OnFault(d); }
+        __except (Filter(GetExceptionInformation())) { OnFault(d); }
     }
 
     // True when the call came from WoW.exe itself. Other mods (ComfyAtmosphere) issue extra draws of their own
