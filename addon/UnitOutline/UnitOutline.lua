@@ -11,29 +11,19 @@ local panel, enableCheck
 local plates = {}
 local sent -- last enable value pushed to the DLL
 
--- smart mode: on while the player is in combat and at least db.autoMin attackable, living, in-combat units have a
--- nameplate. Brief dips below that (a pack scattering, a nameplate event arriving late) are ridden out for
--- GRACE seconds so outlines don't flicker off mid-fight; a sustained drop turns them off.
-local GRACE = 8
-local lastGood = 0
+-- smart mode: on while the player is in combat and at least db.autoMin attackable, living enemies currently have a
+-- nameplate in view (the menu's "enemy nameplates in view"). Re-checked live every time, no timers.
 local function Engaged()
-    if not UnitAffectingCombat("player") then
-        lastGood = 0
-        return false
-    end
+    if not UnitAffectingCombat("player") then return false end
     local need = UnitOutlineDB.autoMin or 2
     local n = 0
     for token in pairs(plates) do
-        if UnitExists(token) and UnitCanAttack("player", token) and not UnitIsDead(token)
-            and UnitAffectingCombat(token) then
+        if UnitExists(token) and UnitCanAttack("player", token) and not UnitIsDead(token) then
             n = n + 1
-            if n >= need then
-                lastGood = GetTime()
-                return true
-            end
+            if n >= need then return true end
         end
     end
-    return lastGood > 0 and GetTime() - lastGood < GRACE
+    return false
 end
 
 local function Apply()
