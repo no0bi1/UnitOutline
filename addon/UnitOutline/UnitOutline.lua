@@ -11,16 +11,16 @@ local panel, enableCheck
 local plates = {}
 local sent -- last enable value pushed to the DLL
 
--- smart mode: turns on when the player is in combat and at least db.autoMin attackable, living, in-combat units
--- have a nameplate, then stays on until combat ends. The count dips as a big pack scatters or nameplate events
--- lose track of a unit; re-checking it every time switched outlines off mid-fight.
-local latched = false
+-- smart mode: on while the player is in combat and at least db.autoMin attackable, living, in-combat units have a
+-- nameplate. Brief dips below that (a pack scattering, a nameplate event arriving late) are ridden out for
+-- GRACE seconds so outlines don't flicker off mid-fight; a sustained drop turns them off.
+local GRACE = 8
+local lastGood = 0
 local function Engaged()
     if not UnitAffectingCombat("player") then
-        latched = false
+        lastGood = 0
         return false
     end
-    if latched then return true end
     local need = UnitOutlineDB.autoMin or 2
     local n = 0
     for token in pairs(plates) do
@@ -28,12 +28,12 @@ local function Engaged()
             and UnitAffectingCombat(token) then
             n = n + 1
             if n >= need then
-                latched = true
+                lastGood = GetTime()
                 return true
             end
         end
     end
-    return false
+    return lastGood > 0 and GetTime() - lastGood < GRACE
 end
 
 local function Apply()
