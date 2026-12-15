@@ -54,7 +54,8 @@ namespace
     // ---- settings, pushed from the GUI addon
     struct Config
     {
-        bool  enable = false, players = true, npcs = true;   // off until the addon pushes settings
+        bool  enable = false, players = true, npcs = true;
+        bool  debug = false;   // log files (UnitOutline.log) are written only while this is on; /uo debug   // off until the addon pushes settings
         bool  src[2][3] = { { true, true, true }, { true, true, true } };   // [target, mouseover][hostile, neutral, friendly]
         float thickness = 2.0f, opacity = 1.0f;
         float hostile[3]  = { 1.0f, 0.1f, 0.1f };
@@ -67,8 +68,8 @@ namespace
     int __fastcall LuaConfig(void* L)
     {
         g_lastConfig = GetTickCount();
-        double v[20];
-        for (int i = 0; i < 20; ++i) v[i] = GameToNumber(L, i + 1);
+        double v[21];
+        for (int i = 0; i < 21; ++i) v[i] = GameToNumber(L, i + 1);
         cfg.enable    = v[0] != 0;
         cfg.thickness = static_cast<float>(v[1] < 0.5 ? 0.5 : v[1] > 6.0 ? 6.0 : v[1]);
         cfg.opacity   = static_cast<float>(v[2] < 0.0 ? 0.0 : v[2] > 1.0 ? 1.0 : v[2]);
@@ -82,6 +83,7 @@ namespace
         }
         cfg.players = v[18] != 0;
         cfg.npcs    = v[19] != 0;
+        cfg.debug   = v[20] != 0;
         return 0;
     }
 
@@ -92,7 +94,7 @@ namespace
     void Note(const char* fmt, unsigned a = 0, unsigned b = 0, unsigned c = 0)
     {
         static int lines;
-        if (lines >= 300) return;
+        if (!cfg.debug || lines >= 300) return;
         ++lines;
         if (FILE* f = fopen("UnitOutline.log", "a"))
         {
@@ -257,6 +259,7 @@ namespace
 
     void Log(const char* text)
     {
+        if (cfg.debug)
         if (FILE* f = fopen("UnitOutline.log", "a")) { fputs(text, f); fclose(f); }
     }
 

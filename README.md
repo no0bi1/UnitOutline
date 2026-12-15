@@ -5,7 +5,7 @@ Reaction-colored silhouette outline on your target and mouseover unit for the Wo
 
 - Red hostile, yellow neutral, green friendly. Weapons and mounts are outlined with the unit.
 - Settings live in an ESC menu button, "Unit Outline": enable, target, mouseover, thickness,
-  opacity, three colors. No slash commands.
+  opacity, three colors. One slash command: `/uo debug` toggles writing `UnitOutline.log` next to WoW.exe (off by default, saved per account).
 
 ## Install
 

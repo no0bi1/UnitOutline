@@ -2,7 +2,7 @@ BINDING_HEADER_UNITOUTLINE = "Unit Outline"
 BINDING_NAME_UNITOUTLINE_TOGGLE = "Toggle outline"
 
 local defaults = {
-    enable = 1, auto = 0, autoMin = 2, players = 1, npcs = 1, thickness = 2, opacity = 1,
+    enable = 1, debug = 0, auto = 0, autoMin = 2, players = 1, npcs = 1, thickness = 2, opacity = 1,
     tsrc = { 1, 1, 1 }, msrc = { 1, 1, 1 },
     hostile = { 1, 0.1, 0.1 }, neutral = { 1, 1, 0 }, friendly = { 0, 0.8, 0 },
 }
@@ -41,7 +41,7 @@ local function Apply()
         db.friendly[1], db.friendly[2], db.friendly[3],
         db.tsrc[1], db.tsrc[2], db.tsrc[3],
         db.msrc[1], db.msrc[2], db.msrc[3],
-        db.players, db.npcs)
+        db.players, db.npcs, db.debug)
 end
 
 function UnitOutline_Toggle()
@@ -184,6 +184,19 @@ local function Build()
     Slider("UnitOutlineOpacity", "Opacity", -350, "opacity", 0.1, 1, 0.1)
 
     InterfaceOptions_AddCategory(panel)
+end
+
+SLASH_UNITOUTLINE1 = "/unitoutline"
+SLASH_UNITOUTLINE2 = "/uo"
+SlashCmdList["UNITOUTLINE"] = function(msg)
+    if string.lower(msg or "") == "debug" then
+        local db = UnitOutlineDB
+        db.debug = 1 - (db.debug or 0)
+        DEFAULT_CHAT_FRAME:AddMessage("Unit Outline debug logging (UnitOutline.log) " .. (db.debug == 1 and "ON" or "OFF"), 1, 1, 0)
+        Apply()
+    else
+        DEFAULT_CHAT_FRAME:AddMessage("Unit Outline: /uo debug  - toggle UnitOutline.log (off by default)", 1, 1, 0)
+    end
 end
 
 local driver = CreateFrame("Frame")
