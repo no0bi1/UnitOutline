@@ -617,8 +617,30 @@ namespace
         dipHooked = true;
     }
 
+    bool Hook(uintptr_t target, void* detour, void* original)
+    {
+        void* t = reinterpret_cast<void*>(target);
+        return MH_CreateHook(t, detour, reinterpret_cast<void**>(original)) == MH_OK && MH_EnableHook(t) == MH_OK;
+    }
+
+    // Hooked on the first world frame, not in DllMain, so DLLs that patch these functions
+    // (wow_turbo replaces kBatch[0]) have already done so and we wrap theirs.
+    bool HookBatches()
+    {
+        void* const detour[6] = {
+            reinterpret_cast<void*>(&BatchDetour<0>), reinterpret_cast<void*>(&BatchDetour<1>), reinterpret_cast<void*>(&BatchDetour2),
+            reinterpret_cast<void*>(&BatchDetour<3>), reinterpret_cast<void*>(&BatchDetour<4>), reinterpret_cast<void*>(&BatchDetour<5>),
+        };
+        for (int i = 0; i < 6; ++i)
+            if (!Hook(kBatch[i], detour[i], &origBatch[i])) return false;
+        return true;
+    }
+
+    bool batchesTried;
+
     int __fastcall RenderWorldDetour(void* self, void*)
     {
+        if (!batchesTried) { batchesTried = true; if (!HookBatches()) OutputDebugStringA("UnitOutline: batch hooks failed, outlines stay off\n"); }
         void* L = GameContext();
         static unsigned tick;
         if (Valid(reinterpret_cast<uint32_t>(L)) && (L != luaState || (++tick & 63) == 0))
@@ -646,12 +668,6 @@ namespace
         ReleaseResources();
         origRelease(self, flag);
     }
-
-    bool Hook(uintptr_t target, void* detour, void* original)
-    {
-        void* t = reinterpret_cast<void*>(target);
-        return MH_CreateHook(t, detour, reinterpret_cast<void**>(original)) == MH_OK && MH_EnableHook(t) == MH_OK;
-    }
 }
 
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
@@ -659,13 +675,7 @@ BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     if (MH_Initialize() != MH_OK) return FALSE;
 
-    void* detour[6] = {
-        reinterpret_cast<void*>(&BatchDetour<0>), reinterpret_cast<void*>(&BatchDetour<1>), reinterpret_cast<void*>(&BatchDetour2),
-        reinterpret_cast<void*>(&BatchDetour<3>), reinterpret_cast<void*>(&BatchDetour<4>), reinterpret_cast<void*>(&BatchDetour<5>),
-    };
-    bool ok = Hook(kRenderWorld, reinterpret_cast<void*>(&RenderWorldDetour), &origRenderWorld)
-           && Hook(kReleaseD3d, reinterpret_cast<void*>(&ReleaseDetour), &origRelease);
-    for (int i = 0; i < 6 && ok; ++i)
-        ok = Hook(kBatch[i], detour[i], &origBatch[i]);
+    const bool ok = Hook(kRenderWorld, reinterpret_cast<void*>(&RenderWorldDetour), &origRenderWorld)
+                 && Hook(kReleaseD3d, reinterpret_cast<void*>(&ReleaseDetour), &origRelease);
     return ok ? TRUE : FALSE;
 }
